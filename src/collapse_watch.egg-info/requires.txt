@@ -1,0 +1,8 @@
+openbb<5,>=4.7.1
+pandas<3,>=2.2
+numpy<3,>=1.26
+typer<1,>=0.12
+rich<15,>=13.7
+
+[dev]
+pytest<9,>=8.2

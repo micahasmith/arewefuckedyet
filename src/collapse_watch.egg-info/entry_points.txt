@@ -1,0 +1,2 @@
+[console_scripts]
+collapse-watch = collapse_watch.cli:app

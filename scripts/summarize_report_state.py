@@ -8,13 +8,15 @@ from urllib.error import URLError, HTTPError
 from urllib.request import Request, urlopen
 
 
-def ask_llm(endpoint: str, model: str, title: str, context: list[str], table_rows: list[dict]) -> str:
+def ask_llm(endpoint: str, model: str, title: str, context: list[str], table_rows: list[dict]) -> tuple[str, str]:
     prompt = "\n".join(
         [
-            f"You are writing a short analytical note for a report section titled: {title}",
+            f"You are writing an analytical note for a report section titled: {title}",
             "",
-            "Use the table below to produce 3-5 concise sentences.",
-            "Focus on trend, risk, forecast shape, and what deserves monitoring next.",
+            "Use the provided tabular data to produce a comprehensive interpretation.",
+            "You MUST make an opinionated decision about the future trajectory of these signals based on the attached data.",
+            "Do not restrict yourself to a specific length. Explain the implications of the data thoroughly.",
+            "When analyzing dual-forecasts, explicitly contrast the 12-month Prophet baseline against the 2026-only ARIMA momentum model.",
             "Do not mention being an AI model.",
             "",
             "Context:",
@@ -28,7 +30,7 @@ def ask_llm(endpoint: str, model: str, title: str, context: list[str], table_row
         "model": model,
         "temperature": 0.2,
         "messages": [
-            {"role": "system", "content": "You write sober market-risk report commentary."},
+            {"role": "system", "content": "You write sober, highly opinionated, and forward-looking market-risk report commentary."},
             {"role": "user", "content": prompt},
         ],
     }
@@ -38,7 +40,7 @@ def ask_llm(endpoint: str, model: str, title: str, context: list[str], table_row
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(req, timeout=120) as response:
+    with urlopen(req, timeout=300) as response:
         parsed = json.loads(response.read().decode("utf-8"))
     choices = parsed.get("choices") or []
     if not choices:
@@ -47,11 +49,26 @@ def ask_llm(endpoint: str, model: str, title: str, context: list[str], table_row
     if isinstance(first, dict):
         message = first.get("message")
         if isinstance(message, dict) and "content" in message:
-            return str(message["content"])
+            return prompt, str(message["content"])
         if "text" in first:
-            return str(first["text"])
+            return prompt, str(first["text"])
     raise RuntimeError("LLM response missing message content")
 
+import concurrent.futures
+
+def process_request(key, request, tables, args):
+    table_rows = tables.get(request["table_key"], [])
+    try:
+        prompt_text, response_text = ask_llm(
+            args.endpoint,
+            args.model,
+            request["title"],
+            request.get("context", []),
+            table_rows,
+        )
+        return key, prompt_text, response_text
+    except Exception as exc:
+        return key, "Prompt generation failed.", f"AI analysis unavailable: {exc}"
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -66,27 +83,35 @@ def main() -> int:
     ai_requests = state.get("ai_requests", {})
     tables = state.get("tables", {})
     ai_analysis: dict[str, str] = {}
+    ai_prompts: dict[str, str] = {}
 
     for key, request in ai_requests.items():
+        print(f"Generating AI analysis for: {key}...")
         table_rows = tables.get(request["table_key"], [])
         try:
-            ai_analysis[key] = ask_llm(
+            prompt_text, response_text = ask_llm(
                 args.endpoint,
                 args.model,
                 request["title"],
                 request.get("context", []),
                 table_rows,
             )
-        except (URLError, HTTPError, TimeoutError, RuntimeError) as exc:
+            ai_prompts[key] = prompt_text
+            ai_analysis[key] = response_text
+            print(f"Successfully generated analysis for: {key}")
+        except Exception as exc:
             if args.require_ai:
-                print("LLM FAILURE", file=sys.stderr)
-                print(str(exc), file=sys.stderr)
+                print(f"LLM FAILURE on {key}: {exc}", file=sys.stderr)
                 return 1
+            ai_prompts[key] = "Prompt generation failed."
             ai_analysis[key] = f"AI analysis unavailable: {exc}"
+            print(f"Failed to generate analysis for: {key} ({exc})")
 
     state["ai_analysis"] = ai_analysis
+    state["ai_prompts"] = ai_prompts
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_text(json.dumps(state, indent=2))
+    print(f"Saved completed state to {args.output}")
     return 0
 
 

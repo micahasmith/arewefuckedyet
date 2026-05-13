@@ -4,7 +4,7 @@ parse_args <- function(values) {
   parsed <- list(
     input = "reports/collapse_watch_report.Rmd",
     state = "reports/state/report_state_plus_ai.json",
-    output = "reports/output/collapse_watch_report.pdf"
+    output = "reports/output/global_macro_energy_systemic_risk_dossier.pdf"
   )
   i <- 1
   while (i <= length(values)) {

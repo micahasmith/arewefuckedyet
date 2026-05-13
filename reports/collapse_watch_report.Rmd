@@ -1,0 +1,360 @@
+---
+title: "Global Macro-Energy & Systemic Risk Dossier"
+subtitle: "Data aggregated via OpenBB, EIA, and FRED. Forecasts generated using Meta Prophet (12-month baseline), Auto-ARIMA (2026 momentum), and Local LLM Synthesis."
+author: 
+  - "Automated Intelligence Pipeline"
+  - "Micah Smith, micah@heurai.com"
+date: "`r format(Sys.time(), '%B %d, %Y %H:%M:%S %Z')`"
+output:
+  pdf_document:
+    latex_engine: pdflatex
+    toc: false
+    number_sections: false
+    fig_caption: true
+    keep_tex: false
+fontsize: 11pt
+geometry: margin=0.8in
+linkcolor: NavyBlue
+urlcolor: NavyBlue
+colorlinks: true
+header-includes:
+  - \usepackage[T1]{fontenc}
+  - \usepackage{mathpazo}
+  - \usepackage[scaled=0.92]{helvet}
+  - \usepackage{zi4}
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{fancyhdr}
+  - \usepackage{array}
+  - \usepackage[dvipsnames]{xcolor}
+  - \pagestyle{fancy}
+  - \setlength{\headheight}{14pt}
+  - \fancyhf{}
+  - \fancyfoot[C]{\thepage}
+  - \linespread{1.03}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 4.4,
+  dpi = 150
+)
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(jsonlite)
+library(knitr)
+library(tibble)
+library(scales)
+
+theme_set(
+  theme_minimal(base_family = "sans", base_size = 11) +
+    theme(
+      panel.grid.minor = element_blank(),
+      panel.grid.major.x = element_blank(),
+      plot.title = element_text(face = "bold", colour = "#143A5E", size = 14),
+      plot.subtitle = element_text(colour = "#45657D", size = 10),
+      axis.title = element_text(colour = "#143A5E"),
+      strip.text = element_text(face = "bold", colour = "#143A5E")
+    )
+)
+
+soft_fill <- "#D8E5F0"
+ink <- "#143A5E"
+accent <- "#B64926"
+
+state <- fromJSON(Sys.getenv("CW_STATE_PATH"), simplifyVector = FALSE)
+
+rows_to_df <- function(key) {
+  rows <- state$tables[[key]]
+  if (length(rows) == 0) return(tibble())
+  bind_rows(lapply(rows, as_tibble))
+}
+
+plot_state <- function(key) state$plots[[key]]
+ai_text <- function(key) {
+  text <- state$ai_analysis[[key]]
+  if (is.null(text) || identical(text, "")) "AI analysis unavailable." else text
+}
+ai_prompt <- function(key) {
+  text <- state$ai_prompts[[key]]
+  if (is.null(text) || identical(text, "")) "AI prompt unavailable." else text
+}
+
+plot_prophet_state <- function(key) {
+  ps <- plot_state(key)
+  if (is.null(ps)) {
+    return(NULL)
+  }
+  if (ps$kind == "prophet_dual") {
+    history <- bind_rows(lapply(ps$history, as_tibble))
+    fc_12m <- bind_rows(lapply(ps$fc_12m, as_tibble))
+    fc_2026 <- bind_rows(lapply(ps$fc_2026, as_tibble))
+    
+    history$ds <- as.Date(history$ds)
+    fc_12m$ds <- as.Date(fc_12m$ds)
+    fc_2026$ds <- as.Date(fc_2026$ds)
+    
+    # Crop history to last 12m for display
+    display_start <- max(history$ds) - 365
+    history <- history %>% filter(ds >= display_start)
+    
+    ggplot() +
+      geom_ribbon(data = fc_12m, aes(x = ds, ymin = yhat_lower, ymax = yhat_upper), fill = "#1F77B4", alpha = 0.1) +
+      geom_ribbon(data = fc_2026, aes(x = ds, ymin = yhat_lower, ymax = yhat_upper), fill = "#8E5EA2", alpha = 0.1) +
+      geom_line(data = fc_12m, aes(x = ds, y = yhat), colour = "#1F77B4", linewidth = 1, linetype = "solid") +
+      geom_line(data = fc_2026, aes(x = ds, y = yhat), colour = "#8E5EA2", linewidth = 1, linetype = "dashed") +
+      geom_line(data = history, aes(x = ds, y = actual), colour = ink, linewidth = 0.65) +
+      labs(title = ps$title, subtitle = ps$subtitle, x = NULL, y = ps$y_label)
+  } else {
+    # Legacy handler for any non-dual plots if they remain
+    history <- bind_rows(lapply(ps$history_last_12m, as_tibble))
+    forecast <- bind_rows(lapply(ps$forecast_display, as_tibble))
+    history$ds <- as.Date(history$ds)
+    forecast$ds <- as.Date(forecast$ds)
+    ggplot() +
+      geom_ribbon(data = forecast, aes(x = ds, ymin = yhat_lower, ymax = yhat_upper), fill = soft_fill, alpha = 0.6) +
+      geom_line(data = forecast, aes(x = ds, y = yhat), colour = ink, linewidth = 0.9) +
+      geom_line(data = history, aes(x = ds, y = actual), colour = accent, linewidth = 0.65) +
+      labs(title = ps$title, subtitle = ps$subtitle, x = NULL, y = ps$y_label)
+  }
+}
+
+plot_macro_state <- function() {
+  macro_path <- "reports/data/us_oil_macro_20y.csv"
+  if (!file.exists(macro_path)) return(NULL)
+  
+  df <- read_csv(macro_path, show_col_types = FALSE)
+  df$date <- as.Date(df$date)
+  
+  # 20 Year View: Net Exports vs SPR
+  p1 <- ggplot(df, aes(x = date)) +
+    geom_area(aes(y = net_exports), fill = "#E41A1C", alpha = 0.3) +
+    geom_line(aes(y = spr / 100), colour = "#377EB8", linewidth = 0.8) + # Scaled SPR
+    scale_y_continuous(sec.axis = sec_axis(~.*100, name = "SPR Stocks (k bbl)")) +
+    labs(title = "US Net Crude Exports (Area) vs SPR Levels (Line)", 
+         subtitle = "20-year history: Negative area means US is a Net Importer of Crude",
+         x = NULL, y = "Net Exports (k bbl/day)")
+  
+  # 12 Month View: Import Burden vs Retail Price
+  df_12m <- df %>% filter(date >= max(date) - 365)
+  p2 <- ggplot(df_12m, aes(x = date)) +
+    geom_line(aes(y = import_burden), colour = "#4DAF4A", linewidth = 1) +
+    geom_line(aes(y = diesel * 10), colour = "#FF7F00", linewidth = 1) + # Scaled Diesel
+    scale_y_continuous(sec.axis = sec_axis(~./10, name = "Retail Diesel ($/gal)")) +
+    labs(title = "Import Burden (DXY * Imports) vs Retail Diesel", 
+         subtitle = "Last 12 months: Testing if consumer prices track import costs",
+         x = NULL, y = "Import Burden Index")
+  
+  list(p1, p2)
+}
+
+plot_indexed_state <- function(key) {
+  ps <- plot_state(key)
+  frame <- bind_rows(lapply(ps$frame, as_tibble))
+  frame$date <- as.Date(frame$date)
+  values <- unlist(ps$colors, use.names = TRUE)
+  labels <- unlist(ps$labels, use.names = TRUE)
+
+  ggplot(frame, aes(date, indexed, colour = series)) +
+    geom_line(linewidth = 0.75) +
+    scale_color_manual(values = values, labels = labels) +
+    labs(title = ps$title, subtitle = ps$subtitle, x = NULL, y = ps$y_label, colour = NULL)
+}
+
+render_ai_block <- function(key) {
+  cat("**AI System Prompt Used:**\n\n")
+  cat("```text\n")
+  cat(ai_prompt(key))
+  cat("\n```\n\n")
+  cat("**AI Analysis Output:**\n\n")
+  cat(ai_text(key))
+  cat("\n\n")
+}
+
+latest <- state$meta$latest
+header_label_tex <- gsub("_", "\\\\_", state$meta$header_label)
+```
+
+```{r report-header, results='asis'}
+cat(sprintf("\\fancyhead[L]{%s}\n", header_label_tex))
+cat("\\fancyhead[R]{Oil and Hormuz forecast dossier}\n")
+```
+
+## Core Analytical Inquiries & Executive Summary
+
+This dossier systematically investigates macroeconomic vulnerabilities and geopolitical chokepoints using a combination of empirical data extraction (OpenBB, EIA, FRED), dual-model forecasting, and AI interpretation. 
+
+**The primary hypotheses under investigation are:**
+
+1. **The "Energy Independence" & Import Burden Hypothesis:** Despite the narrative of domestic independence, do U.S. consumer energy prices remain mathematically tethered to the cost of importing foreign oil using strong dollars (DXY)?
+2. **Geopolitical Chokepoint Degradation:** Is shipping and tanker capacity through the Strait of Hormuz showing signs of structural blockade? We contrast long-term Prophet baselines against short-term ARIMA momentum to identify accelerating decay.
+3. **The Retail Truth Gap:** Are consumer fuel prices accurately reflecting wholesale crude market realities, or are domestic retail providers artificially inflating prices and masking systemic stress?
+4. **Systemic Stress Convergence:** Do isolated disruptions in crude pricing, dollar strength, volatility (VIX), and shipping logistics coalesce into a measurable, worsening composite risk regime?
+
+**Current Market Snapshot:**
+The analysis is anchored by **Brent at `r dollar(latest$brent)`**, **Hormuz tanker capacity at `r comma(latest$hormuz_tanker_capacity)` metric tons**, and a composite **stress index of `r latest$stress_index` / 100**.
+
+```{r warnings-table}
+kable(rows_to_df("warning_text"), col.names = "Data and provider notes", booktabs = TRUE)
+```
+
+## AAA Consumer Snapshot
+
+```{r aaa-snapshot-table}
+kable(rows_to_df("aaa_snapshot"), booktabs = TRUE, caption = "Current AAA consumer fuel snapshot")
+```
+
+```{r aaa-snapshot-ai, results='asis'}
+render_ai_block("aaa_snapshot")
+```
+
+## Indicator Deck
+
+```{r indicator-table}
+kable(rows_to_df("indicator"), booktabs = TRUE)
+```
+
+```{r indicator-history}
+plot_indexed_state("indicator_history")
+```
+
+```{r indicator-history-table}
+kable(rows_to_df("indicator_history"), booktabs = TRUE, caption = "Recent observations for the indexed signal deck")
+```
+
+```{r indicator-history-ai, results='asis'}
+render_ai_block("indicator_history")
+```
+
+## Single-Signal Forecasts
+
+### Brent Crude
+
+```{r single-brent-plot}
+plot_prophet_state("single_brent")
+```
+
+```{r single-brent-table}
+kable(rows_to_df("single_brent"), booktabs = TRUE, caption = "Brent crude dual-model forecast checkpoints")
+```
+
+```{r single-brent-ai, results='asis'}
+render_ai_block("single_brent")
+```
+
+### Hormuz Tanker Capacity
+
+```{r single-hormuz-plot}
+plot_prophet_state("single_hormuz")
+```
+
+```{r single-hormuz-table}
+kable(rows_to_df("single_hormuz"), booktabs = TRUE, caption = "Hormuz tanker capacity dual-model forecast checkpoints")
+```
+
+```{r single-hormuz-ai, results='asis'}
+render_ai_block("single_hormuz")
+```
+
+### Composite Stress Index
+
+```{r single-stress-plot}
+plot_prophet_state("single_stress")
+```
+
+```{r single-stress-table}
+kable(rows_to_df("single_stress"), booktabs = TRUE, caption = "Stress index dual-model forecast checkpoints")
+```
+
+```{r single-stress-ai, results='asis'}
+render_ai_block("single_stress")
+```
+
+### U.S. Diesel Retail Prices
+
+```{r single-diesel-plot}
+plot_prophet_state("single_diesel")
+```
+
+```{r single-diesel-table}
+kable(rows_to_df("single_diesel"), booktabs = TRUE, caption = "U.S. diesel price dual-model forecast checkpoints")
+```
+
+```{r single-diesel-ai, results='asis'}
+render_ai_block("single_diesel")
+```
+
+## Market Truth Vs Consumer Prices
+
+```{r truth-gap-plot}
+plot_indexed_state("truth_gap")
+```
+
+```{r truth-gap-table}
+kable(rows_to_df("truth_gap"), booktabs = TRUE, caption = "Observed and forecast consumer truth-gap checkpoints")
+```
+
+```{r truth-gap-ai, results='asis'}
+render_ai_block("truth_gap")
+```
+
+## Forecast Comparison
+
+```{r comparison-table}
+kable(rows_to_df("comparison"), booktabs = TRUE, caption = "End-of-horizon forecast comparison across model types")
+```
+
+```{r comparison-ai, results='asis'}
+render_ai_block("comparison")
+```
+
+## Final AI Analysis
+
+```{r final-ai-table}
+kable(rows_to_df("final_summary"), booktabs = TRUE, caption = "Final summary inputs")
+```
+
+```{r final-ai-analysis, results='asis'}
+render_ai_block("final_summary")
+```
+
+## US Oil Macro Analysis: Import Dependency vs Domestic Independence
+
+This section evaluates the hypothesis that US consumer energy prices remain fundamentally tethered to the cost of foreign oil imports and currency strength, despite the narrative of energy independence.
+
+```{r macro-table}
+kable(rows_to_df("macro_summary"), booktabs = TRUE, caption = "US Oil Macro summary and Import Burden metrics")
+```
+
+```{r macro-ai, results='asis'}
+render_ai_block("macro_analysis")
+```
+
+### 20-Year Historical Context
+
+```{r macro-20y-plot}
+macro_plots <- plot_macro_state()
+if (!is.null(macro_plots)) macro_plots[[1]]
+```
+
+The area chart above tracks US Net Crude Exports (Exports - Imports). A negative value (shaded red) indicates the US is a net importer of crude oil. The blue line tracks SPR levels. Historically, the US remains a structural net importer of the heavy crude varieties required by its refinery complex.
+
+### Last 12 Months: The "Import Burden" Hypothesis
+
+```{r macro-12m-plot}
+if (!is.null(macro_plots)) macro_plots[[2]]
+```
+
+The "Import Burden" index is calculated as `DXY * Crude Imports`. This metric represents the actual purchasing cost for the foreign oil inflows required to keep US refineries at capacity. If retail diesel (orange line) tracks this burden more closely than domestic production metrics, it suggests US consumer inflation is an imported phenomenon.
+
+## Interpretation Notes
+
+- Forecasts are generated once upstream into serialized state, then AI analysis is added in a separate pass.
+- The PDF render stage reads only the enriched state file and does not recompute Prophet forecasts.
+- All original graph families remain present, including the 2026 trend overlay on Prophet forecast plots.

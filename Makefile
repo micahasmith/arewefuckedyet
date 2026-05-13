@@ -46,7 +46,7 @@ summarize:
 	$(PYTHON) scripts/summarize_report_state.py --input reports/state/report_state.json --output reports/state/report_state_plus_ai.json --endpoint $(LLM_ENDPOINT) --model $(LLM_MODEL)
 
 report:
-	Rscript scripts/render_report_from_state.R --input reports/collapse_watch_report.Rmd --state reports/state/report_state_plus_ai.json --output reports/output/collapse_watch_report.pdf
+	Rscript scripts/render_report_from_state.R --input reports/collapse_watch_report.Rmd --state reports/state/report_state_plus_ai.json --output reports/output/global_macro_energy_systemic_risk_dossier.pdf
 
 llm-check:
 	@curl -fsS $(LLM_MODELS_ENDPOINT) >/dev/null 2>&1 || (echo "LLM FAILURE" && exit 1)
@@ -59,7 +59,7 @@ llm-smoke:
 
 build: llm-check llm-smoke test export-data state
 	$(PYTHON) scripts/summarize_report_state.py --input reports/state/report_state.json --output reports/state/report_state_plus_ai.json --endpoint $(LLM_ENDPOINT) --model $(LLM_MODEL) --require-ai
-	Rscript scripts/render_report_from_state.R --input reports/collapse_watch_report.Rmd --state reports/state/report_state_plus_ai.json --output reports/output/collapse_watch_report.pdf
+	Rscript scripts/render_report_from_state.R --input reports/collapse_watch_report.Rmd --state reports/state/report_state_plus_ai.json --output reports/output/global_macro_energy_systemic_risk_dossier.pdf
 
 llm:
 	llama-server -m ~/models/qwen2.5-coder-32b-instruct-q4_k_m.gguf -c 4096 --port 8081 -ngl 99 --mlock -fa on -rea off

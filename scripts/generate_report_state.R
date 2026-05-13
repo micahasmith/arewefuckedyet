@@ -27,7 +27,7 @@ ensure_package <- function(pkg) {
   }
 }
 
-required_packages <- c("prophet", "dplyr", "tidyr", "readr", "jsonlite", "tibble")
+required_packages <- c("prophet", "dplyr", "tidyr", "readr", "jsonlite", "tibble", "forecast")
 invisible(lapply(required_packages, ensure_package))
 
 options <- parse_args(args)
@@ -40,6 +40,7 @@ library(tidyr)
 library(readr)
 library(jsonlite)
 library(tibble)
+library(forecast)
 
 raw <- read_csv(normalizePath(options$data, mustWork = TRUE), show_col_types = FALSE)
 raw$date <- as.Date(raw$date)
@@ -64,19 +65,6 @@ fit_single_signal <- function(data, target, horizon_days) {
   future <- make_future_dataframe(model, periods = horizon_days, freq = "day")
   forecast <- predict(model, future)
   list(train = train, forecast = forecast)
-}
-
-fit_single_signal_windowed <- function(data, target, horizon_days, mode) {
-  windowed <- data
-  max_date <- max(data$date, na.rm = TRUE)
-  if (mode == "last_12m") {
-    windowed <- data %>% filter(date >= max_date - 365)
-  } else if (mode == "ytd_2026") {
-    windowed <- data %>% filter(format(date, "%Y") == "2026")
-  } else {
-    stop(sprintf("Unsupported mode: %s", mode), call. = FALSE)
-  }
-  fit_single_signal(windowed, target, horizon_days)
 }
 
 forecast_regressor <- function(data, target, horizon_days) {
@@ -109,17 +97,33 @@ fit_mixed_signal <- function(data, target, regressors, horizon_days) {
   list(train = train, forecast = forecast)
 }
 
-fit_mixed_signal_windowed <- function(data, target, regressors, horizon_days, mode) {
-  windowed <- data
-  max_date <- max(data$date, na.rm = TRUE)
+fit_arima_windowed <- function(data, target, horizon_days) {
+  windowed <- data %>% filter(format(date, "%Y") == "2026")
+  train_ts <- ts(windowed[[target]], frequency = 365)
+  model <- auto.arima(train_ts)
+  fc <- forecast(model, h = horizon_days)
+  
+  # Map back to dates
+  history_end <- max(windowed$date)
+  future_dates <- history_end + (1:horizon_days)
+  
+  forecast_df <- tibble(
+    ds = future_dates,
+    yhat = as.numeric(fc$mean),
+    yhat_lower = as.numeric(fc$lower[, 2]), # 95% interval
+    yhat_upper = as.numeric(fc$upper[, 2])
+  )
+  list(train = windowed %>% transmute(ds = date, y = .data[[target]]), forecast = forecast_df)
+}
+
+fit_single_signal_windowed <- function(data, target, horizon_days, mode) {
   if (mode == "last_12m") {
-    windowed <- data %>% filter(date >= max_date - 365)
+    windowed <- data %>% filter(date >= max(data$date) - 365)
+    return(fit_single_signal(windowed, target, horizon_days))
   } else if (mode == "ytd_2026") {
-    windowed <- data %>% filter(format(date, "%Y") == "2026")
-  } else {
-    stop(sprintf("Unsupported mode: %s", mode), call. = FALSE)
+    return(fit_arima_windowed(data, target, horizon_days))
   }
-  fit_mixed_signal(windowed, target, regressors, horizon_days)
+  stop(sprintf("Unsupported mode: %s", mode), call. = FALSE)
 }
 
 forecast_snapshot_table <- function(result, signal_label, horizon_days, mode_label) {
@@ -128,7 +132,7 @@ forecast_snapshot_table <- function(result, signal_label, horizon_days, mode_lab
   target_days <- c(30, 60, 90)
   target_days <- target_days[target_days <= horizon_days]
   bind_rows(lapply(target_days, function(day_n) {
-    row <- future %>% slice(min(day_n, n()))
+    row <- if (day_n <= nrow(future)) future %>% slice(day_n) else future %>% tail(1)
     tibble(
       Signal = signal_label,
       Model = mode_label,
@@ -145,17 +149,41 @@ window_prediction_bundle <- function(data, target, signal_label, horizon_days) {
   last_12m_result <- fit_single_signal_windowed(data, target, horizon_days, "last_12m")
   ytd_2026_result <- fit_single_signal_windowed(data, target, horizon_days, "ytd_2026")
   list(
-    last_12m = forecast_snapshot_table(last_12m_result, signal_label, horizon_days, "Last-12-month model"),
-    ytd_2026 = forecast_snapshot_table(ytd_2026_result, signal_label, horizon_days, "2026-only model")
+    last_12m = last_12m_result,
+    ytd_2026 = ytd_2026_result,
+    table_last_12m = forecast_snapshot_table(last_12m_result, signal_label, horizon_days, "Last-12-month model (Prophet)"),
+    table_ytd_2026 = forecast_snapshot_table(ytd_2026_result, signal_label, horizon_days, "2026-only model (ARIMA)")
   )
 }
 
-window_prediction_bundle_mixed <- function(data, target, regressors, signal_label, horizon_days) {
-  last_12m_result <- fit_mixed_signal_windowed(data, target, regressors, horizon_days, "last_12m")
-  ytd_2026_result <- fit_mixed_signal_windowed(data, target, regressors, horizon_days, "ytd_2026")
+# Redefine bundles using new naming
+bundle_brent <- window_prediction_bundle(raw, "brent_close", "Brent crude", horizon_days)
+bundle_hormuz <- window_prediction_bundle(raw, "hormuz_capacity_tanker", "Hormuz tanker capacity", horizon_days)
+bundle_stress <- window_prediction_bundle(raw, "stress_index", "Stress index", horizon_days)
+bundle_diesel <- window_prediction_bundle(raw, "us_diesel_price", "U.S. diesel retail price", horizon_days)
+
+make_dual_plot_state <- function(bundle, title, subtitle, y_label) {
+  # History for the last 12 months
+  history <- bundle$last_12m$train %>% transmute(ds = as.character(ds), actual = y)
+  
+  # Forecast for the 12m Prophet model
+  fc_12m <- bundle$last_12m$forecast %>% transmute(
+    ds = as.character(ds), yhat, yhat_lower, yhat_upper
+  )
+  
+  # Forecast for the 2026 ARIMA model
+  fc_2026 <- bundle$ytd_2026$forecast %>% transmute(
+    ds = as.character(ds), yhat, yhat_lower, yhat_upper
+  )
+  
   list(
-    last_12m = forecast_snapshot_table(last_12m_result, signal_label, horizon_days, "Last-12-month model"),
-    ytd_2026 = forecast_snapshot_table(ytd_2026_result, signal_label, horizon_days, "2026-only model")
+    kind = "prophet_dual",
+    title = title,
+    subtitle = subtitle,
+    y_label = y_label,
+    history = history,
+    fc_12m = fc_12m,
+    fc_2026 = fc_2026
   )
 }
 
@@ -164,56 +192,6 @@ history_snapshot_table <- function(data, columns) {
     select(all_of(columns)) %>%
     tail(10) %>%
     mutate(across(where(is.numeric), ~ round(.x, 2)))
-}
-
-make_prophet_plot_state <- function(result, title, subtitle, y_label) {
-  history <- result$train %>% transmute(ds = as.character(ds), actual = y)
-  forecast <- result$forecast %>% transmute(
-    ds = as.character(ds),
-    yhat, yhat_lower, yhat_upper, trend
-  )
-  history_dates <- as.Date(history$ds)
-  forecast_dates <- as.Date(forecast$ds)
-  history_end <- max(history_dates)
-  display_start <- history_end - 365
-  forecast_end <- history_end + horizon_days
-  forecast_3m_end <- history_end + 90
-
-  history_last_12m <- history[history_dates >= display_start, , drop = FALSE]
-  trend_last_12m <- forecast[
-    forecast_dates >= display_start & forecast_dates <= history_end,
-    c("ds", "trend"),
-    drop = FALSE
-  ]
-  trend_2026 <- forecast[
-    format(forecast_dates, "%Y") == "2026",
-    c("ds", "trend"),
-    drop = FALSE
-  ]
-  forecast_next_3m <- forecast[
-    forecast_dates > history_end & forecast_dates <= forecast_3m_end,
-    ,
-    drop = FALSE
-  ]
-  forecast_display <- forecast[
-    forecast_dates >= display_start & forecast_dates <= forecast_end,
-    ,
-    drop = FALSE
-  ]
-
-  list(
-    kind = "prophet",
-    title = title,
-    subtitle = subtitle,
-    y_label = y_label,
-    history = history,
-    forecast = forecast,
-    history_last_12m = history_last_12m,
-    trend_last_12m = trend_last_12m,
-    trend_2026 = trend_2026,
-    forecast_next_3m = forecast_next_3m,
-    forecast_display = forecast_display
-  )
 }
 
 make_indexed_plot_state <- function(data, columns, labels, colors, title, subtitle) {
@@ -301,31 +279,66 @@ comparison <- bind_rows(
   metric_row("Stress index", stress_single, stress_mixed)
 ) %>% mutate(across(where(is.numeric), ~ round(.x, 2)))
 
-windowed_predictions <- list(
-  single_brent = window_prediction_bundle(raw, "brent_close", "Brent crude", horizon_days),
-  single_hormuz = window_prediction_bundle(raw, "hormuz_capacity_tanker", "Hormuz tanker capacity", horizon_days),
-  single_stress = window_prediction_bundle(raw, "stress_index", "Stress index", horizon_days),
-  single_diesel = window_prediction_bundle(raw, "us_diesel_price", "U.S. diesel retail price", horizon_days),
-  mixed_brent = window_prediction_bundle_mixed(raw, "brent_close", c("wti_close", "vix_close", "dxy_close", "xle_close", "hormuz_capacity_tanker"), "Brent crude", horizon_days),
-  mixed_stress = window_prediction_bundle_mixed(raw, "stress_index", c("brent_close", "brent_wti_spread", "vix_close", "dxy_close", "hormuz_capacity_tanker"), "Stress index", horizon_days),
-  mixed_diesel = window_prediction_bundle_mixed(raw, "us_diesel_price", c("brent_close", "wti_close", "dxy_close", "vix_close"), "U.S. diesel retail price", horizon_days)
-)
+# Redefine bundles using new naming
+bundle_brent <- window_prediction_bundle(raw, "brent_close", "Brent crude", horizon_days)
+bundle_hormuz <- window_prediction_bundle(raw, "hormuz_capacity_tanker", "Hormuz tanker capacity", horizon_days)
+bundle_stress <- window_prediction_bundle(raw, "stress_index", "Stress index", horizon_days)
+bundle_diesel <- window_prediction_bundle(raw, "us_diesel_price", "U.S. diesel retail price", horizon_days)
 
-single_brent_dual_table <- bind_rows(windowed_predictions$single_brent$last_12m, windowed_predictions$single_brent$ytd_2026)
-single_hormuz_dual_table <- bind_rows(windowed_predictions$single_hormuz$last_12m, windowed_predictions$single_hormuz$ytd_2026)
-single_stress_dual_table <- bind_rows(windowed_predictions$single_stress$last_12m, windowed_predictions$single_stress$ytd_2026)
-single_diesel_dual_table <- bind_rows(windowed_predictions$single_diesel$last_12m, windowed_predictions$single_diesel$ytd_2026)
-mixed_brent_dual_table <- bind_rows(windowed_predictions$mixed_brent$last_12m, windowed_predictions$mixed_brent$ytd_2026)
-mixed_stress_dual_table <- bind_rows(windowed_predictions$mixed_stress$last_12m, windowed_predictions$mixed_stress$ytd_2026)
-mixed_diesel_dual_table <- bind_rows(windowed_predictions$mixed_diesel$last_12m, windowed_predictions$mixed_diesel$ytd_2026)
+make_dual_plot_state <- function(bundle, title, subtitle, y_label) {
+  # History for the last 12 months
+  history <- bundle$last_12m$train %>% transmute(ds = as.character(ds), actual = y)
+  
+  # Forecast for the 12m Prophet model
+  fc_12m <- bundle$last_12m$forecast %>% transmute(
+    ds = as.character(ds), yhat, yhat_lower, yhat_upper
+  )
+  
+  # Forecast for the 2026 ARIMA model
+  fc_2026 <- bundle$ytd_2026$forecast %>% transmute(
+    ds = as.character(ds), yhat, yhat_lower, yhat_upper
+  )
+  
+  list(
+    kind = "prophet_dual",
+    title = title,
+    subtitle = subtitle,
+    y_label = y_label,
+    history = history,
+    fc_12m = fc_12m,
+    fc_2026 = fc_2026
+  )
+}
+
+single_brent_dual_table <- bind_rows(bundle_brent$table_last_12m, bundle_brent$table_ytd_2026)
+single_hormuz_dual_table <- bind_rows(bundle_hormuz$table_last_12m, bundle_hormuz$table_ytd_2026)
+single_stress_dual_table <- bind_rows(bundle_stress$table_last_12m, bundle_stress$table_ytd_2026)
+single_diesel_dual_table <- bind_rows(bundle_diesel$table_last_12m, bundle_diesel$table_ytd_2026)
 
 final_summary_table <- bind_rows(
   comparison %>% transmute(Section = "Forecast comparison", Signal, Date = as.character(latest_row$date[[1]]), Value = Latest, Note = "Latest observed value"),
   single_brent_dual_table %>% transmute(Section = "Brent single dual", Signal, Date, Value = Forecast, Note = paste(Model, Horizon)),
-  mixed_brent_dual_table %>% transmute(Section = "Brent mixed dual", Signal, Date, Value = Forecast, Note = paste(Model, Horizon)),
-  single_stress_dual_table %>% transmute(Section = "Stress single dual", Signal, Date, Value = Forecast, Note = paste(Model, Horizon)),
-  mixed_stress_dual_table %>% transmute(Section = "Stress mixed dual", Signal, Date, Value = Forecast, Note = paste(Model, Horizon))
+  single_stress_dual_table %>% transmute(Section = "Stress single dual", Signal, Date, Value = Forecast, Note = paste(Model, Horizon))
 ) %>% mutate(Value = round(Value, 2))
+
+macro_path <- "reports/data/us_oil_macro_20y.csv"
+macro_summary_table <- tibble(Metric = "No macro data found", Value = 0, Note = "")
+if (file.exists(macro_path)) {
+  macro_raw <- read_csv(macro_path, show_col_types = FALSE)
+  latest_macro <- tail(macro_raw, 1)
+  avg_12m_macro <- tail(macro_raw, 52) %>% summarize(across(where(is.numeric), mean))
+  
+  macro_summary_table <- tribble(
+    ~Metric, ~Value, ~Note,
+    "Latest Crude Imports", latest_macro$imports, "k bbl/day",
+    "Latest Crude Exports", latest_macro$exports, "k bbl/day",
+    "Latest Net Exports", latest_macro$net_exports, "k bbl/day (Negative = Net Importer)",
+    "Latest SPR Stocks", latest_macro$spr, "k bbl",
+    "Latest Import Burden", latest_macro$import_burden, "Index (DXY * Imports)",
+    "12m Avg Net Exports", avg_12m_macro$net_exports, "k bbl/day",
+    "12m Avg Import Burden", avg_12m_macro$import_burden, "Index"
+  ) %>% mutate(Value = round(Value, 2))
+}
 
 state <- list(
   meta = list(
@@ -351,11 +364,9 @@ state <- list(
     single_hormuz = to_rows(single_hormuz_dual_table),
     single_stress = to_rows(single_stress_dual_table),
     single_diesel = to_rows(single_diesel_dual_table),
-    mixed_brent = to_rows(mixed_brent_dual_table),
-    mixed_stress = to_rows(mixed_stress_dual_table),
-    mixed_diesel = to_rows(mixed_diesel_dual_table),
     truth_gap = to_rows(truth_gap_table),
     comparison = to_rows(comparison),
+    macro_summary = to_rows(macro_summary_table),
     final_summary = to_rows(final_summary_table)
   ),
   plots = list(
@@ -367,13 +378,10 @@ state <- list(
       "Indexed signal history",
       "All series rebased to 100 at the left edge for shape comparison"
     ),
-    single_brent = make_prophet_plot_state(brent_single, "Brent crude single-signal forecast", "Univariate Prophet model using Brent history only", "USD per barrel"),
-    single_hormuz = make_prophet_plot_state(hormuz_single, "Hormuz tanker-capacity single-signal forecast", "Univariate Prophet model for chokepoint tanker flow", "Estimated metric tons"),
-    single_stress = make_prophet_plot_state(stress_single, "Composite stress index single-signal forecast", "Univariate Prophet model for the house stress index", "Index points"),
-    single_diesel = make_prophet_plot_state(diesel_single, "U.S. diesel retail price single-signal forecast", "Prophet forecast using EIA weekly U.S. diesel retail history", "USD per gallon"),
-    mixed_brent = make_prophet_plot_state(brent_mixed, "Brent mixed-signal forecast", "Prophet with WTI, VIX, DXY, xle_close, and Hormuz tanker capacity as external regressors", "USD per barrel"),
-    mixed_stress = make_prophet_plot_state(stress_mixed, "Composite stress index mixed-signal forecast", "Prophet with oil, spread, volatility, dollar, and shipping regressors", "Index points"),
-    mixed_diesel = make_prophet_plot_state(diesel_mixed, "U.S. diesel price mixed-signal forecast", "Prophet with Brent, WTI, DXY, and VIX as external regressors", "USD per gallon"),
+    single_brent = make_dual_plot_state(bundle_brent, "Brent crude dual-forecast", "Blue: 12-month Prophet | Purple: 2026-only ARIMA", "USD per barrel"),
+    single_hormuz = make_dual_plot_state(bundle_hormuz, "Hormuz tanker-capacity dual-forecast", "Blue: 12-month Prophet | Purple: 2026-only ARIMA", "Estimated metric tons"),
+    single_stress = make_dual_plot_state(bundle_stress, "Composite stress index dual-forecast", "Blue: 12-month Prophet | Purple: 2026-only ARIMA", "Index points"),
+    single_diesel = make_dual_plot_state(bundle_diesel, "U.S. diesel retail price dual-forecast", "Blue: 12-month Prophet | Purple: 2026-only ARIMA", "USD per gallon"),
     truth_gap = make_indexed_plot_state(
       raw,
       c("brent_close", "us_regular_gas_price", "us_diesel_price", "consumer_truth_gap"),
@@ -384,18 +392,16 @@ state <- list(
     )
   ),
   ai_requests = list(
-    aaa_snapshot = list(title = "AAA Consumer Snapshot", table_key = "aaa_snapshot", context = c("This table is the live consumer-facing retail fuel snapshot scraped from AAA.", "Comment on immediate consumer pain levels and near-term retail pressure.")),
-    indicator_history = list(title = "Indicator Deck", table_key = "indicator_history", context = c("This section summarizes recent observations behind the indexed history chart.", "Comment on oil, volatility, dollar, shipping flow, and the composite stress index together.")),
-    single_brent = list(title = "Brent Crude Single-Signal Dual-Forecast", table_key = "single_brent", context = c("This table compares two univariate Prophet models for Brent crude: one trained on the last 12 months, and one trained only on 2026 data.", "Compare the two forecast families. Discuss whether 2026-only data implies a more aggressive or different trend than the full year.")),
-    single_hormuz = list(title = "Hormuz Tanker Capacity Dual-Forecast", table_key = "single_hormuz", context = c("This table compares two models for projected tanker-capacity throughput: last-12-months vs 2026-only.", "Compare the two forecast families. Identify if the 2026-only window suggests accelerating chokepoint degradation.")),
-    single_stress = list(title = "Stress Index Dual-Forecast", table_key = "single_stress", context = c("This table compares last-12-months vs 2026-only univariate stress index forecasts.", "Compare the two forecast families. Note if recent 2026 volatility is causing the short-window model to diverge from the long-window one.")),
-    single_diesel = list(title = "US Diesel Prices Dual-Forecast", table_key = "single_diesel", context = c("This table compares last-12-months vs 2026-only diesel price forecasts.", "Compare the two forecast families. Discuss whether recent price action is skewing the 2026 model higher.")),
-    mixed_brent = list(title = "Brent Mixed-Signal Dual-Forecast", table_key = "mixed_brent", context = c("This table compares multivariate forecasts using last-12-months vs 2026-only training windows.", "Compare the two forecast families. Discuss whether the addition of 2026-specific regressors changes the outlook.")),
-    mixed_stress = list(title = "Stress Index Mixed-Signal Dual-Forecast", table_key = "mixed_stress", context = c("This table compares multivariate stress-index forecasts using last-12-months vs 2026-only training windows.", "Compare the two forecast families. Note convergence or divergence in broader risk scenarios.")),
-    mixed_diesel = list(title = "US Diesel Mixed-Signal Dual-Forecast", table_key = "mixed_diesel", context = c("This table compares multivariate diesel retail price forecasts using last-12-months vs 2026-only training windows.", "Compare the two forecast families. Explain if the 2026-only view suggests a decoupling from macro inputs.")),
-    truth_gap = list(title = "Market Truth Vs Consumer Prices", table_key = "truth_gap", context = c("The consumer truth gap compares retail fuel prices against crude translated into per-gallon terms.", "Discuss whether consumer prices are validating, lagging, or overstating what the market is saying.")),
-    comparison = list(title = "Forecast Comparison", table_key = "comparison", context = c("This section compares latest values with end-of-horizon single-signal and mixed-signal forecasts.", "Highlight where model disagreement or convergence matters most.")),
-    final_summary = list(title = "Final AI Analysis", table_key = "final_summary", context = c("This is the closing summary for the entire report.", "Synthesize oil, Hormuz flow, diesel, retail consumer pressure, and the market-truth gap into a concise conclusion. Specifically address the discrepancy between long-term and 2026-only model outlooks."))
+    aaa_snapshot = list(title = "AAA Consumer Snapshot", table_key = "aaa_snapshot", context = c("Evaluate the immediate trajectory of consumer pain.", "Is the retail consumer approaching a breaking point? Pick an opinionated stance on whether these specific gas and diesel prices signal imminent demand destruction.")),
+    indicator_history = list(title = "Indicator Deck", table_key = "indicator_history", context = c("Analyze the convergence of oil, volatility (VIX), dollar strength (DXY), and shipping flow (Hormuz).", "Make a definitive call: Are these indicators signaling a coordinated systemic stress event, or is this isolated market noise? State your position clearly based on the data.")),
+    single_brent = list(title = "Brent Crude Dual-Forecast (Prophet vs ARIMA)", table_key = "single_brent", context = c("Contrast the 12-month Prophet baseline against the 2026-only ARIMA momentum model.", "ARIMA is heavily weighted toward recent 2026 action. You must decide: Is the 2026 momentum a temporary deviation, or is it structurally breaking the 12-month baseline? State your opinion explicitly.")),
+    single_hormuz = list(title = "Hormuz Tanker Capacity Dual-Forecast (Prophet vs ARIMA)", table_key = "single_hormuz", context = c("Evaluate the dual-forecast for Hormuz tanker capacity.", "Take a firm position: Does the ARIMA short-term model suggest an accelerating geopolitical blockade, or does the long-term Prophet model indicate resilience? Pick a side and defend it.")),
+    single_stress = list(title = "Stress Index Dual-Forecast (Prophet vs ARIMA)", table_key = "single_stress", context = c("Analyze the composite stress index trajectory.", "Make an opinionated decision: Is the risk regime worsening irreversibly according to the ARIMA momentum, or will it revert to the Prophet mean? State what the future holds.")),
+    single_diesel = list(title = "US Diesel Prices Dual-Forecast (Prophet vs ARIMA)", table_key = "single_diesel", context = c("Examine the dual-forecast for U.S. retail diesel.", "Take a definitive stance on freight and logistics costs: Will the short-term momentum (ARIMA) trigger a supply-chain inflation shock, or is the 12-month baseline accurate?")),
+    truth_gap = list(title = "Market Truth Vs Consumer Prices", table_key = "truth_gap", context = c("The 'Truth Gap' compares retail prices against wholesale crude.", "Are retail fuel providers artificially inflating prices beyond what crude justifies? Make an opinionated call on whether the market is lying to the consumer.")),
+    macro_analysis = list(title = "US Oil Macro: The Import Burden Hypothesis", table_key = "macro_summary", context = c("Analyze the 'Import Burden' index (DXY * Imports) alongside Net Exports.", "You must take a controversial and opinionated stance: Is the U.S. narrative of 'Energy Independence' mathematically false based on this data? Are consumer prices actually tethered to the cost of importing foreign oil using strong dollars? Pick a side.")),
+    comparison = list(title = "Forecast Comparison", table_key = "comparison", context = c("Review the divergence between the baseline and momentum forecasts across all signals.", "Identify the single greatest risk vector. Make a bold prediction about which signal will break first.")),
+    final_summary = list(title = "Final AI Analysis", table_key = "final_summary", context = c("Synthesize all data: Oil, Hormuz flow, Diesel, Retail Truth Gap, and Import Dependency.", "Do not write a generic summary. Deliver an aggressive, opinionated conclusion about the macroeconomic future over the next 90 days. What is the inevitable outcome?"))
   )
 )
 

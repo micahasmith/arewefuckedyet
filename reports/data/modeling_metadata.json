@@ -1,0 +1,15 @@
+{
+  "rows": 2178,
+  "columns": 54,
+  "warnings": [],
+  "aaa_snapshot": {
+    "source": "AAA",
+    "regular_current": 4.504,
+    "regular_yesterday": 4.52,
+    "diesel_current": 5.644,
+    "diesel_yesterday": 5.636,
+    "diesel_week_ago": 5.659,
+    "diesel_month_ago": 5.663,
+    "diesel_year_ago": 3.51
+  }
+}
